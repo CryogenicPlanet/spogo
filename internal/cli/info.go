@@ -25,6 +25,7 @@ type PlaylistCmd struct {
 	Add    PlaylistAddCmd    `kong:"cmd,help='Add tracks to playlist.'"`
 	Remove PlaylistRemoveCmd `kong:"cmd,help='Remove tracks from playlist.'"`
 	Tracks PlaylistTracksCmd `kong:"cmd,help='List playlist tracks.'"`
+	Mix    PlaylistMixCmd    `kong:"cmd,help='Inspect native Mix; plan transitions; experiment only in the approved private lab.'"`
 }
 
 type ShowCmd struct {

@@ -27,3 +27,5 @@ coverage.out
 *.swp
 *.swo
 *~
+# Local authorized lab IDs, native snapshots, and live verification receipts.
+.local/
