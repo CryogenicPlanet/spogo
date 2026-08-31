@@ -27,6 +27,15 @@ automatic transitions are produced by native Automix/C++ and need not appear
 in the playlist GET response. `auto` means “clear custom override,” not “the CLI
 has inspected or auditioned the automatic transition.”
 
+The hardened build also passed live lab regressions: dry-run and identical
+restore left the mix revision unchanged; a missing backup directory refused
+the write; None and Fade restore produced exact prewrite snapshots with `0600`
+permissions. A temporary third track then allowed two independent custom
+transitions: changing and restoring the first left the second byte-identical.
+The second override was cleared and the temporary track removed, leaving the
+original two-track order and Fade intact. Spotify's desktop playlist visibly
+recognized the saved transition as Fade. No preview or audio test was started.
+
 ## Scope and safety
 
 - `mix inspect` reads saved recipes, UIDs, metadata, base and mix revisions.
@@ -38,8 +47,28 @@ has inspected or auditioned the automatic transition.”
   Spotify `canMixPlaylist`, adjacent UIDs, order fingerprint, base revision, and
   mix revision are all checked before a write. Dry run is the default; add
   `--apply` deliberately.
+- Every `--apply` also requires an explicit `--backup-dir`. It must already
+  exist, be owned by the current effective user, and have no group/other
+  permissions (normally `0700`). Actual mutations first save the exact validated
+  preflight snapshot in an exclusively created `0600` JSON file with a UTC
+  timestamp and random suffix. File and directory are synced before any POST;
+  filesystem failures stop the write. The receipt includes `backup_path`.
+  The directory is held open while creating the file to avoid path-substitution
+  races. This experimental write path currently requires Unix permission and
+  directory-sync support; inspect/plan remain available elsewhere.
+- After backup I/O, the CLI reinspects order, base/mix revisions, mix state,
+  custom recipe bytes and private permission before sending the signal. It also
+  checks every **non-target saved custom recipe** is unchanged after the write.
+  Computed backend Auto baselines are not treated as saved custom overrides.
+- A target with an existing custom recipe outside the safe restore subset is
+  rejected before overwrite **or clear**, so the CLI cannot knowingly destroy
+  a transition it cannot restore. An identical supported None/Fade/restore, or
+  enabling an already-mixed playlist, returns `already_configured`,
+  `verified=true`, `applied=false`: no POST and no new backup. Empty-to-empty
+  `auto` remains a rejected no-op.
 - Revision checks are **preflight guards, not a proven atomic compare-and-swap**
-  on the mix overlay. Avoid concurrent editing. Any uncertain delivery or
+  on the mix overlay, even with the post-backup recheck. Avoid concurrent
+  editing. Any uncertain delivery or
   readback failure requires a fresh inspection before deciding what to do.
   Mutations are never automatically retried or redirected.
 - Recipe import supports only the observed unit-speed, non-beatmatched
@@ -80,12 +109,25 @@ Native operation template (dry run until `--apply` is appended):
   --preset fade --start-a 570040ms --start-b 0s --duration 8s --json
 ```
 
+To apply, first create a private local backup directory you choose (for example,
+`mkdir -m 700 .local-mix-backups`), then append
+`--backup-dir .local-mix-backups --apply` to the command. Keep this directory
+outside source control. There is no implicit backup destination.
+
 The example timing is **not a recommendation for arbitrary tracks**. All three
 cue/duration flags are mandatory for Fade; the CLI never guesses them. `none`
 uses the native 1ms zero-cue sentinel. `auto` refuses an empty-to-empty no-op.
 `restore --recipe-snapshot PATH` restores a same-playlist/same-pair inspect JSON
 snapshot after schema and timing validation. Inspect again between operations:
 the mix revision is expected to change.
+
+The automatic prewrite files use the same snapshot JSON format. They are
+recovery records, **not an automatic rollback transaction**: if the previous
+pair had a supported nonempty custom recipe, use `restore` with that backup
+after a fresh inspect; if it had no override, clear with `auto`. `enable` also
+records its prior state, but this branch has no `disable` operation and cannot
+restore an unmixed playlist state itself. Do not interpret a saved backup as
+support for arbitrary native recipe imports or full-playlist undo.
 
 `bun scripts/save-mix-lab-snapshot.mjs` performs read-only inspection of the
 locally authorized two-track lab and writes its saved recipe snapshot into
@@ -146,4 +188,8 @@ Offline tests cover native wire fixtures/validation, adjacent occurrence identit
 duration checks, metadata enrichment, required local authorization, exact lab
 guards, private permissions, healthy lenses, stale base/mix/order revisions,
 dry-run no-write, HTTP-ack-not-proof, uncertain delivery no-retry, and clear/restore
-round trips. UTC avoids an unrelated existing timezone-sensitive history test.
+round trips; three-track neighboring custom-recipe preservation and corruption;
+unrestorable-target rejection; no-write identical-state operations; unique 0600
+prewrite backups, private-directory enforcement and filesystem failure; and a
+changed revision during the post-backup recheck. UTC avoids an unrelated existing
+timezone-sensitive history test.

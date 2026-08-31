@@ -32,10 +32,14 @@ type PlaylistMixNativeCmd struct {
 	Duration            string `help:"For fade only: explicit overlap, 1s–35s and no more than 20 percent of either track."`
 	FromUID             string `help:"Outgoing occurrence UID (required except enable)."`
 	ToUID               string `help:"Incoming adjacent UID (required except enable)."`
+	BackupDir           string `type:"path" help:"Required with --apply: existing private directory for a durable, exclusive 0600 prewrite snapshot."`
 	Apply               bool   `help:"Actually send the native signal; default is dry run."`
 }
 
 func (cmd *PlaylistMixNativeCmd) Run(ctx *app.Context) error {
+	if cmd.Apply && cmd.BackupDir == "" {
+		return fmt.Errorf("--backup-dir pointing to an existing private directory is required with --apply")
+	}
 	p, err := spotify.ParseTypedID(cmd.Playlist, "playlist")
 	if err != nil {
 		return err
@@ -52,11 +56,14 @@ func (cmd *PlaylistMixNativeCmd) Run(ctx *app.Context) error {
 	if err != nil {
 		return err
 	}
-	result, err := spotify.WriteNativePlaylistMix(cmdCtx, client, spotify.NativeMixWrite{PlaylistID: p.ID, ExpectedName: cmd.ExpectName, ExpectedRevision: cmd.ExpectedRevision, ExpectedMixRevision: cmd.ExpectedMixRevision, ExpectedOrder: cmd.ExpectedOrder, FromUID: cmd.FromUID, ToUID: cmd.ToUID, Preset: cmd.Preset, RecipeBase64: recipe, StartAMS: a, StartBMS: b, DurationMS: duration, DryRun: !cmd.Apply})
+	result, err := spotify.WriteNativePlaylistMix(cmdCtx, client, spotify.NativeMixWrite{PlaylistID: p.ID, ExpectedName: cmd.ExpectName, ExpectedRevision: cmd.ExpectedRevision, ExpectedMixRevision: cmd.ExpectedMixRevision, ExpectedOrder: cmd.ExpectedOrder, FromUID: cmd.FromUID, ToUID: cmd.ToUID, Preset: cmd.Preset, RecipeBase64: recipe, StartAMS: a, StartBMS: b, DurationMS: duration, BackupDir: cmd.BackupDir, DryRun: !cmd.Apply})
 	if err != nil && result.Status == "" {
 		return err
 	}
-	lines := []string{fmt.Sprintf("Native Mix %s: applied=%v verified=%v (no audio playback)", cmd.Preset, result.Applied, result.Verified)}
+	lines := []string{fmt.Sprintf("Native Mix %s: status=%s applied=%v verified=%v (no audio playback)", cmd.Preset, result.Status, result.Applied, result.Verified)}
+	if result.BackupPath != "" {
+		lines = append(lines, "Prewrite rollback snapshot: "+result.BackupPath)
+	}
 	if emitErr := ctx.Output.Emit(result, lines, lines); emitErr != nil {
 		return emitErr
 	}

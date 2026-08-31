@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/steipete/spogo/internal/spotify"
@@ -12,6 +13,13 @@ import (
 func TestMixSetFailsClosedBeforeClient(t *testing.T) {
 	if err := (&PlaylistMixSetCmd{}).Run(nil); err != spotify.ErrNativeMixUnsupported {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestNativeMixApplyRequiresBackupBeforeClient(t *testing.T) {
+	cmd := PlaylistMixNativeCmd{Apply: true}
+	if err := cmd.Run(nil); err == nil || !strings.Contains(err.Error(), "--backup-dir") {
+		t.Fatalf("missing backup directory did not fail before client initialization: %v", err)
 	}
 }
 

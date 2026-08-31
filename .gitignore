@@ -29,3 +29,5 @@ coverage.out
 *~
 # Local authorized lab IDs, native snapshots, and live verification receipts.
 .local/
+.local-mix-backups/
+mix-before-*.json

@@ -180,6 +180,7 @@ type NativeMixWrite struct {
 	StartAMS            int64
 	StartBMS            int64
 	DurationMS          int64
+	BackupDir           string
 	DryRun              bool
 }
 
@@ -193,6 +194,7 @@ type NativeMixResult struct {
 	FromUID      string       `json:"from_uid,omitempty"`
 	ToUID        string       `json:"to_uid,omitempty"`
 	RecipeBase64 string       `json:"recipe_base64,omitempty"`
+	BackupPath   string       `json:"backup_path,omitempty"`
 	After        *MixSnapshot `json:"after,omitempty"`
 }
 
@@ -220,6 +222,9 @@ func (c *ConnectClient) NativePlaylistMix(ctx context.Context, in NativeMixWrite
 	labID, labName := os.Getenv("SPOGO_MIX_LAB_PLAYLIST"), os.Getenv("SPOGO_MIX_LAB_NAME")
 	if !nativePlaylistID.MatchString(labID) || !strings.HasPrefix(labName, "Mix Lab — CLI Test — ") || in.PlaylistID != labID || in.ExpectedName != labName {
 		return NativeMixResult{}, errors.New("native Mix writes require explicit local SPOGO_MIX_LAB_PLAYLIST and SPOGO_MIX_LAB_NAME authorization matching this exact private test playlist")
+	}
+	if !in.DryRun && strings.TrimSpace(in.BackupDir) == "" {
+		return NativeMixResult{}, errors.New("--backup-dir pointing to an existing private directory is required for --apply")
 	}
 	if in.Preset != "fade" && (in.StartAMS != 0 || in.StartBMS != 0 || in.DurationMS != 0) {
 		return NativeMixResult{}, errors.New("explicit cue/duration values are only supported for manual Fade")
@@ -252,8 +257,10 @@ func (c *ConnectClient) NativePlaylistMix(ctx context.Context, in NativeMixWrite
 	}
 	var signal map[string]any
 	result := NativeMixResult{Status: "dry_run", Operation: in.Preset, PlaylistURI: before.PlaylistURI, FromUID: in.FromUID, ToUID: in.ToUID}
+	alreadyConfigured := false
 	switch in.Preset {
 	case "enable":
+		alreadyConfigured = before.NativeMixState == "mixed" && before.MixRevision != "absent"
 		// Native setMixState(true): signal data lens_identifier='mix',
 		// client payload PlaylistMixed{playlist_mixed:true}.
 		signal = map[string]any{"identifier": "mix-state", "data": b64(wireBytes(1, []byte("mix"))), "clientPayload": b64(wireVarint(1, 1))}
@@ -281,6 +288,11 @@ func (c *ConnectClient) NativePlaylistMix(ctx context.Context, in NativeMixWrite
 		}
 		if in.Preset == "auto" && from.RecipeBase64 == "" {
 			return NativeMixResult{}, errors.New("no saved custom transition to clear; auto would be an unverifiable no-op")
+		}
+		if from.RecipeBase64 != "" {
+			if err := validateNativeRecipe(from.RecipeBase64, from, to); err != nil {
+				return NativeMixResult{}, fmt.Errorf("existing custom transition cannot be safely restored; refusing to overwrite or clear it: %w", err)
+			}
 		}
 		uid, _ := hex.DecodeString(from.UID)
 		data := append(wireBytes(1, []byte("mix")), wireBytes(3, uid)...)
@@ -310,12 +322,39 @@ func (c *ConnectClient) NativePlaylistMix(ctx context.Context, in NativeMixWrite
 				return NativeMixResult{}, err
 			}
 		}
+		alreadyConfigured = from.RecipeBase64 == result.RecipeBase64
 		signal = map[string]any{"identifier": "set-transition", "data": b64(data), "clientPayload": b64(payload)}
 	default:
 		return NativeMixResult{}, errors.New("native experimental operations are enable, none, auto, restore, fade")
 	}
+	if alreadyConfigured {
+		result.Status, result.Verified, result.After = "already_configured", true, &before
+		return result, nil
+	}
 	if in.DryRun {
 		return result, nil
+	}
+	result.Status = "backup_failed"
+	result.BackupPath, err = saveNativeMixBackup(in.BackupDir, before)
+	if err != nil {
+		return result, fmt.Errorf("no signal sent: prewrite rollback snapshot failed: %w", err)
+	}
+	// Disk I/O may take time. Recheck the exact snapshot we backed up before
+	// sending anything; this is still not an atomic server-side compare-and-swap.
+	result.Status = "prewrite_recheck_failed"
+	current, err := c.PlaylistMixSnapshot(ctx, in.PlaylistID)
+	if err != nil {
+		return result, fmt.Errorf("no signal sent: prewrite reinspection failed: %w", err)
+	}
+	if current.Name != before.Name || current.OrderFingerprint != before.OrderFingerprint || current.NativeRevision != before.NativeRevision || current.MixRevision != before.MixRevision || current.NativeMixState != before.NativeMixState || !current.CanMix {
+		return result, errors.New("no signal sent: playlist or mix state changed while saving the rollback snapshot; inspect again")
+	}
+	if err := unchangedNativeCustomRecipes(before, current, ""); err != nil {
+		return result, fmt.Errorf("no signal sent: custom recipes changed while saving the rollback snapshot: %w", err)
+	}
+	permission, err = c.nativeJSON(ctx, "GET", "/playlist-permission/v1/playlist/"+in.PlaylistID+"/permission/base", nil)
+	if err != nil || getString(permission, "permissionLevel") != "BLOCKED" {
+		return result, errors.New("no signal sent: private permission could not be reconfirmed after saving the rollback snapshot")
 	}
 	result.Status = "delivery_uncertain"
 	query := url.Values{"spotify-apply-lenses": []string{"mix"}}
@@ -332,6 +371,13 @@ func (c *ConnectClient) NativePlaylistMix(ctx context.Context, in NativeMixWrite
 	result.After = &after
 	if after.OrderFingerprint != before.OrderFingerprint || after.Name != before.Name || after.NativeRevision != before.NativeRevision || after.MixRevision == "absent" || after.NativeMixState != "mixed" {
 		return result, errors.New("playlist identity/order/base revision changed or mix lens missing; verification failed")
+	}
+	exceptUID := in.FromUID
+	if in.Preset == "enable" {
+		exceptUID = ""
+	}
+	if err := unchangedNativeCustomRecipes(before, after, exceptUID); err != nil {
+		return result, fmt.Errorf("non-target custom transition changed; verification failed: %w", err)
 	}
 	if in.Preset == "enable" {
 		result.Verified = after.NativeMixState == "mixed"
@@ -351,6 +397,23 @@ func (c *ConnectClient) NativePlaylistMix(ctx context.Context, in NativeMixWrite
 	result.Applied = true
 	result.Status = "verified_saved_state"
 	return result, nil
+}
+
+// Compare saved custom bytes only: a native computed Auto baseline may change
+// independently and is not a user-authored override we should preserve.
+func unchangedNativeCustomRecipes(before, after MixSnapshot, exceptUID string) error {
+	if len(before.Items) != len(after.Items) {
+		return errors.New("occurrence count differs")
+	}
+	for i, row := range before.Items {
+		if row.UID != after.Items[i].UID || row.URI != after.Items[i].URI {
+			return errors.New("ordered occurrence identity differs")
+		}
+		if row.UID != exceptUID && row.RecipeBase64 != after.Items[i].RecipeBase64 {
+			return fmt.Errorf("saved custom recipe at position %d differs", row.Position)
+		}
+	}
+	return nil
 }
 
 func b64(v []byte) string { return base64.StdEncoding.EncodeToString(v) }

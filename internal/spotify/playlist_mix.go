@@ -38,6 +38,7 @@ func PlaylistMixCapabilities() MixCapabilities {
 			"Plans are local intent, not Spotify transition recipes; nothing is applied.",
 			"The native command is experimental and hard-locked to the approved private lab; general set without --dry-run fails closed.",
 			"Native lab operations: enable mixing, None, clear to Auto, explicit-cue non-beatmatched Fade, and guarded saved-recipe restore.",
+			"Every --apply requires an explicit existing private --backup-dir; actual writes first save a durable 0600 rollback snapshot (Unix only).",
 			"No audio playback or preview is performed; persisted recipe verification is not an audible quality test.",
 			"Spotify says mixed playlists play as ordinary playlists over Spotify Connect.",
 		},

@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +124,13 @@ func TestNativeRecipeGoldenAndBounds(t *testing.T) {
 
 type mixFixture struct {
 	recipe           string
+	neighborRecipe   string
+	neighborBackend  string
+	threeTracks      bool
+	corruptNeighbor  bool
+	mutateBackend    bool
+	changeOnRecheck  bool
+	nativeReads      int
 	revision         string
 	posts            int
 	postError        bool
@@ -129,6 +139,15 @@ type mixFixture struct {
 	mixed            bool
 	malformedLens    bool
 	staleMetadata    bool
+	beforePost       func()
+}
+
+func (f *mixFixture) items() []MixOccurrence {
+	items := mixTestItems()
+	if f.threeTracks {
+		items = append(items, MixOccurrence{Position: 3, UID: "1111222233334444", URI: "spotify:track:3333333333333333333333", Name: "Synthetic Third Track", DurationMS: 240000})
+	}
+	return items
 }
 
 func (f *mixFixture) client(t *testing.T) *ConnectClient {
@@ -141,14 +160,14 @@ func (f *mixFixture) client(t *testing.T) *ConnectClient {
 	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Query().Get("operationName") == "fetchPlaylist" {
 			items := []any{}
-			for _, i := range mixTestItems() {
+			for _, i := range f.items() {
 				uid := i.UID
 				if f.staleMetadata {
 					uid = "0000000000000000"
 				}
 				items = append(items, map[string]any{"itemV2": map[string]any{"uid": uid, "data": map[string]any{"track": map[string]any{"uri": i.URI, "name": i.Name, "trackDuration": map[string]any{"totalMilliseconds": i.DurationMS}}}}})
 			}
-			return jsonResponse(200, map[string]any{"data": map[string]any{"playlistV2": map[string]any{"name": mixLabPlaylistName, "content": map[string]any{"totalCount": 2, "items": items}}}}), nil
+			return jsonResponse(200, map[string]any{"data": map[string]any{"playlistV2": map[string]any{"name": mixLabPlaylistName, "content": map[string]any{"totalCount": len(items), "items": items}}}}), nil
 		}
 		if strings.Contains(req.URL.Path, "/permission/base") {
 			level := "VIEWER"
@@ -165,6 +184,9 @@ func (f *mixFixture) client(t *testing.T) *ConnectClient {
 				t.Fatal("unexpected write endpoint")
 			}
 			f.posts++
+			if f.beforePost != nil {
+				f.beforePost()
+			}
 			if f.postError {
 				return nil, errors.New("transport interrupted after possible delivery")
 			}
@@ -212,6 +234,12 @@ func (f *mixFixture) client(t *testing.T) *ConnectClient {
 					f.recipe = string(payload[1].b)
 				}
 				f.revision = "next-mix-rev"
+				if f.corruptNeighbor {
+					f.neighborRecipe = "changed-other-custom-recipe"
+				}
+				if f.mutateBackend {
+					f.neighborBackend = "new-computed-auto-baseline"
+				}
 			}
 			return jsonResponse(200, map[string]any{}), nil
 		}
@@ -219,15 +247,25 @@ func (f *mixFixture) client(t *testing.T) *ConnectClient {
 		if f.mixed {
 			attrs[0] = map[string]any{"key": "mix", "value": "true"}
 		}
-		if f.recipe != "" {
+		if f.recipe != "" || f.neighborRecipe != "" {
 			attrs[1] = map[string]any{"key": "has-custom-transitions", "value": "true"}
 		}
 		rows := []any{}
-		for n, i := range mixTestItems() {
+		for n, i := range f.items() {
 			uid, _ := hex.DecodeString(i.UID)
 			a := map[string]any{"itemId": b64(uid)}
 			if n == 0 && f.recipe != "" {
 				a["formatAttributes"] = []any{map[string]any{"key": "automix.auto_transition_recipe", "value": f.recipe}}
+			}
+			if n == 1 {
+				formats := []any{}
+				if f.neighborRecipe != "" {
+					formats = append(formats, map[string]any{"key": "automix.auto_transition_recipe", "value": f.neighborRecipe})
+				}
+				if f.neighborBackend != "" {
+					formats = append(formats, map[string]any{"key": "automix.backend_auto_transition", "value": f.neighborBackend})
+				}
+				a["formatAttributes"] = formats
 			}
 			rows = append(rows, map[string]any{"uri": i.URI, "attributes": a})
 		}
@@ -235,7 +273,11 @@ func (f *mixFixture) client(t *testing.T) *ConnectClient {
 		if f.malformedLens {
 			code = 500
 		}
-		return jsonResponse(200, map[string]any{"revision": "base-rev", "length": 2, "attributes": map[string]any{"name": mixLabPlaylistName, "formatAttributes": attrs}, "capabilities": map[string]any{"canMixPlaylist": true}, "contents": map[string]any{"pos": 0, "items": rows}, "appliedLenses": map[string]any{"states": []any{map[string]any{"identifier": "mix", "revision": f.revision, "status": map[string]any{"httpCode": code}}}}}), nil
+		f.nativeReads++
+		if f.changeOnRecheck && f.nativeReads > 1 {
+			f.revision = "concurrent-mix-edit"
+		}
+		return jsonResponse(200, map[string]any{"revision": "base-rev", "length": len(rows), "attributes": map[string]any{"name": mixLabPlaylistName, "formatAttributes": attrs}, "capabilities": map[string]any{"canMixPlaylist": true}, "contents": map[string]any{"pos": 0, "items": rows}, "appliedLenses": map[string]any{"states": []any{map[string]any{"identifier": "mix", "revision": f.revision, "status": map[string]any{"httpCode": code}}}}}), nil
 	})
 	client := newConnectClientForTests(transport)
 	client.hashes.hashes["fetchPlaylist"] = "hash"
@@ -244,15 +286,17 @@ func (f *mixFixture) client(t *testing.T) *ConnectClient {
 
 func base64Decode(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }
 
-func mixTestWrite() NativeMixWrite {
+func mixTestWrite(t *testing.T) NativeMixWrite {
+	t.Helper()
+	requireNativeMixBackupSupport(t)
 	s := mixTestSnapshot()
-	return NativeMixWrite{PlaylistID: mixLabPlaylistID, ExpectedName: mixLabPlaylistName, ExpectedRevision: "base-rev", ExpectedMixRevision: "mix-rev", ExpectedOrder: s.OrderFingerprint, FromUID: s.Items[0].UID, ToUID: s.Items[1].UID, Preset: "none"}
+	return NativeMixWrite{PlaylistID: mixLabPlaylistID, ExpectedName: mixLabPlaylistName, ExpectedRevision: "base-rev", ExpectedMixRevision: "mix-rev", ExpectedOrder: s.OrderFingerprint, FromUID: s.Items[0].UID, ToUID: s.Items[1].UID, Preset: "none", BackupDir: mixPrivateTempDir(t)}
 }
 
 func TestNativeMixWriteVerifiedReadback(t *testing.T) {
 	f := mixFixture{private: true, mixed: true}
 	client := f.client(t)
-	result, err := client.NativePlaylistMix(context.Background(), mixTestWrite())
+	result, err := client.NativePlaylistMix(context.Background(), mixTestWrite(t))
 	if err != nil || !result.Applied || !result.Acknowledged || !result.Verified || f.posts != 1 || result.After.Items[0].DurationMS != 578040 {
 		t.Fatalf("result=%+v posts=%d err=%v", result, f.posts, err)
 	}
@@ -264,7 +308,7 @@ func TestNativeMixWriteVerifiedReadback(t *testing.T) {
 func TestNativeMixRequiresLocalAuthorizationBeforeNetwork(t *testing.T) {
 	t.Setenv("SPOGO_MIX_LAB_PLAYLIST", "")
 	t.Setenv("SPOGO_MIX_LAB_NAME", "")
-	if _, err := (&ConnectClient{}).NativePlaylistMix(context.Background(), mixTestWrite()); err == nil || !strings.Contains(err.Error(), "local SPOGO_MIX_LAB_PLAYLIST") {
+	if _, err := (&ConnectClient{}).NativePlaylistMix(context.Background(), mixTestWrite(t)); err == nil || !strings.Contains(err.Error(), "local SPOGO_MIX_LAB_PLAYLIST") {
 		t.Fatalf("missing authorization did not fail offline: %v", err)
 	}
 }
@@ -273,7 +317,7 @@ func TestNativeMixEnableAndExplicitFadeEnvelope(t *testing.T) {
 	for _, preset := range []string{"enable", "fade"} {
 		t.Run(preset, func(t *testing.T) {
 			f := mixFixture{private: true, mixed: preset != "enable"}
-			w := mixTestWrite()
+			w := mixTestWrite(t)
 			w.Preset = preset
 			if preset == "fade" {
 				w.StartAMS = 570040
@@ -319,7 +363,7 @@ func TestNativeMixWriteGuardsAndNoRetry(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := mixFixture{private: true, mixed: true}
-			w := mixTestWrite()
+			w := mixTestWrite(t)
 			tt.change(&f, &w)
 			result, err := f.client(t).NativePlaylistMix(context.Background(), w)
 			if err == nil || result.Applied || f.posts != tt.wantPosts {
@@ -332,7 +376,7 @@ func TestNativeMixWriteGuardsAndNoRetry(t *testing.T) {
 func TestNativeMixDryRunAndClearRestore(t *testing.T) {
 	f := mixFixture{private: true, mixed: true}
 	c := f.client(t)
-	w := mixTestWrite()
+	w := mixTestWrite(t)
 	w.DryRun = true
 	r, err := c.NativePlaylistMix(context.Background(), w)
 	if err != nil || r.Applied || r.Acknowledged || f.posts != 0 {
@@ -351,5 +395,170 @@ func TestNativeMixDryRunAndClearRestore(t *testing.T) {
 	r, err = c.NativePlaylistMix(context.Background(), w)
 	if err != nil || !r.Verified || f.recipe != w.RecipeBase64 {
 		t.Fatalf("restore: %+v %v", r, err)
+	}
+}
+
+func TestNativeMixPreservesOtherCustomRecipes(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		t.Run(fmt.Sprint("corrupt-neighbor-", corrupt), func(t *testing.T) {
+			f := mixFixture{private: true, mixed: true, threeTracks: true, corruptNeighbor: corrupt, mutateBackend: true, neighborBackend: "old-computed-auto-baseline"}
+			items := f.items()
+			f.recipe = b64(nativeNoTransitionRecipe(items[0], items[1]))
+			f.neighborRecipe = b64(nativeNoTransitionRecipe(items[1], items[2]))
+			oldNeighbor := f.neighborRecipe
+			w := mixTestWrite(t)
+			w.ExpectedOrder = mixOrderFingerprint("spotify:playlist:"+mixLabPlaylistID, items)
+			w.Preset, w.StartAMS, w.DurationMS = "fade", 570040, 8000
+			r, err := f.client(t).NativePlaylistMix(context.Background(), w)
+			if f.posts != 1 || !r.Acknowledged {
+				t.Fatalf("unexpected transport result: %+v %v", r, err)
+			}
+			if corrupt {
+				if err == nil || !strings.Contains(err.Error(), "non-target custom transition changed") || r.Applied || r.Verified {
+					t.Fatalf("claimed success despite changed neighbor: %+v %v", r, err)
+				}
+			} else if err != nil || !r.Applied || !r.Verified || r.After.Items[1].RecipeBase64 != oldNeighbor || r.After.Items[1].BackendRecipeBase64 != "new-computed-auto-baseline" {
+				t.Fatalf("custom preservation/backend baseline handling: %+v %v", r, err)
+			}
+		})
+	}
+}
+
+func TestNativeMixRefusesIrrecoverableExistingRecipe(t *testing.T) {
+	for _, preset := range []string{"none", "auto", "fade", "restore"} {
+		t.Run(preset, func(t *testing.T) {
+			items := mixTestItems()
+			// A syntactically encoded extra native field is intentionally outside
+			// our safe restore subset, rather than merely a non-base64 string.
+			unsupported := b64(append(nativeNoTransitionRecipe(items[0], items[1]), wireVarint(99, 1)...))
+			f := mixFixture{private: true, mixed: true, recipe: unsupported}
+			w := mixTestWrite(t)
+			w.Preset = preset
+			if preset == "fade" {
+				w.StartAMS, w.DurationMS = 570040, 8000
+			}
+			if preset == "restore" {
+				w.RecipeBase64 = b64(nativeNoTransitionRecipe(items[0], items[1]))
+			}
+			r, err := f.client(t).NativePlaylistMix(context.Background(), w)
+			if err == nil || !strings.Contains(err.Error(), "existing custom transition cannot be safely restored") || r.Applied || f.posts != 0 || f.recipe != unsupported {
+				t.Fatalf("overwrote an unrestorable recipe: %+v %v", r, err)
+			}
+			entries, err := os.ReadDir(w.BackupDir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("invalid operation produced a backup: %v %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestNativeMixAlreadyConfiguredDoesNotWrite(t *testing.T) {
+	for _, preset := range []string{"enable", "none", "fade", "restore"} {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dry-run-%v", preset, dryRun), func(t *testing.T) {
+				f := mixFixture{private: true, mixed: true, ackWithoutSaving: true}
+				w := mixTestWrite(t)
+				w.Preset, w.DryRun = preset, dryRun
+				items := mixTestItems()
+				switch preset {
+				case "none", "restore":
+					f.recipe = b64(nativeNoTransitionRecipe(items[0], items[1]))
+					if preset == "restore" {
+						w.RecipeBase64 = f.recipe
+					}
+				case "fade":
+					w.StartAMS, w.DurationMS = 570040, 8000
+					recipe, err := nativeManualFadeRecipe(items[0], items[1], w.StartAMS, 0, w.DurationMS)
+					if err != nil {
+						t.Fatal(err)
+					}
+					f.recipe = b64(recipe)
+				}
+				r, err := f.client(t).NativePlaylistMix(context.Background(), w)
+				if err != nil || r.Status != "already_configured" || !r.Verified || r.Applied || r.Acknowledged || r.BackupPath != "" || f.posts != 0 {
+					t.Fatalf("no-op not represented truthfully: %+v %v", r, err)
+				}
+				entries, err := os.ReadDir(w.BackupDir)
+				if err != nil || len(entries) != 0 {
+					t.Fatalf("no-op created a backup: %v %v", entries, err)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeMixBackupExistsBeforePost(t *testing.T) {
+	f := mixFixture{private: true, mixed: true}
+	w := mixTestWrite(t)
+	f.beforePost = func() {
+		entries, err := os.ReadDir(w.BackupDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("POST before one backup existed: %v %v", entries, err)
+		}
+		path := filepath.Join(w.BackupDir, entries[0].Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snapshot MixSnapshot
+		if err := json.Unmarshal(data, &snapshot); err != nil || snapshot.PlaylistURI != "spotify:playlist:"+mixLabPlaylistID || snapshot.OrderFingerprint != w.ExpectedOrder || snapshot.NativeRevision != w.ExpectedRevision || snapshot.MixRevision != w.ExpectedMixRevision || snapshot.Items[0].RecipeBase64 != "" {
+			t.Fatalf("backup is not the validated prewrite snapshot: %+v %v", snapshot, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("backup not private: %v %v", info, err)
+		}
+	}
+	r, err := f.client(t).NativePlaylistMix(context.Background(), w)
+	if err != nil || !r.Applied || r.BackupPath == "" {
+		t.Fatalf("missing backup receipt: %+v %v", r, err)
+	}
+}
+
+func TestNativeMixBackupFailureAndRecheckStopBeforePost(t *testing.T) {
+	for _, scenario := range []string{"missing-flag", "missing-directory", "not-directory", "concurrent-edit"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := mixFixture{private: true, mixed: true}
+			w := mixTestWrite(t)
+			switch scenario {
+			case "missing-flag":
+				w.BackupDir = ""
+			case "missing-directory":
+				w.BackupDir = filepath.Join(w.BackupDir, "does-not-exist")
+			case "not-directory":
+				w.BackupDir = filepath.Join(w.BackupDir, "not-a-directory")
+				if err := os.WriteFile(w.BackupDir, []byte("existing user file"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "concurrent-edit":
+				f.changeOnRecheck = true
+			}
+			r, err := f.client(t).NativePlaylistMix(context.Background(), w)
+			if err == nil || r.Applied || r.Acknowledged || f.posts != 0 {
+				t.Fatalf("sent mutation after backup/preflight failure: %+v %v", r, err)
+			}
+			if scenario == "concurrent-edit" && (r.BackupPath == "" || r.Status != "prewrite_recheck_failed") {
+				t.Fatalf("lost safe backup on concurrent edit: %+v", r)
+			}
+			if scenario == "missing-flag" && f.nativeReads != 0 {
+				t.Fatal("missing backup flag did not fail before network")
+			}
+			if scenario == "not-directory" {
+				data, readErr := os.ReadFile(w.BackupDir)
+				if readErr != nil || string(data) != "existing user file" {
+					t.Fatal("backup failure modified an existing file")
+				}
+			}
+		})
+	}
+}
+
+func TestNativeMixDryRunNeedsNoBackupDirectory(t *testing.T) {
+	f := mixFixture{private: true, mixed: true}
+	w := mixTestWrite(t)
+	w.BackupDir, w.DryRun = "", true
+	r, err := f.client(t).NativePlaylistMix(context.Background(), w)
+	if err != nil || r.Status != "dry_run" || r.BackupPath != "" || f.posts != 0 {
+		t.Fatalf("dry-run backup behavior: %+v %v", r, err)
 	}
 }
